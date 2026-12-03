@@ -1,0 +1,85 @@
+name: Build core (libbox)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "sing-box tag (empty = latest stable)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve sing-box tag
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release view --repo SagerNet/sing-box --json tagName -q .tagName)
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "sing-box tag: $TAG"
+
+      - name: Clone official sing-box
+        run: git clone --depth 1 --branch "$TAG" https://github.com/SagerNet/sing-box.git
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sing-box/go.mod
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK r28
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.0.13004108" "platforms;android-35"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
+
+      - name: Build libbox.aar (arm64)
+        working-directory: sing-box
+        run: |
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          make lib_install
+          go run ./cmd/internal/build_libbox -target android -platform android/arm64 \
+            || go run ./cmd/internal/build_libbox -target android
+          ls -la *.aar
+
+      - name: Dump libbox API
+        working-directory: sing-box
+        run: |
+          AAR=$(ls libbox.aar 2>/dev/null || ls libbox*.aar | head -n1)
+          mkdir -p ../x && unzip -o "$AAR" classes.jar -d ../x
+          CLASSES=$(unzip -Z1 ../x/classes.jar | grep '\.class$' | grep -v '\$' | sed 's/\.class$//' | tr '/' '.')
+          javap -public -cp ../x/classes.jar $CLASSES > ../libbox-api.txt
+          cp "$AAR" ../libbox.aar
+          echo "classes: $(echo "$CLASSES" | wc -l)"
+
+      - name: Publish release "core"
+        run: |
+          gh release delete core -y --cleanup-tag --repo "${{ github.repository }}" || true
+          gh release create core libbox.aar libbox-api.txt \
+            --repo "${{ github.repository }}" \
+            --title "libbox core ($TAG)" \
+            --notes "Official sing-box $TAG, built from source for android/arm64. No fork, no patches."
+
+      - name: Summary
+        run: |
+          {
+            echo "### sing-box $TAG"
+            echo "AAR size: $(du -h libbox.aar | cut -f1)"
+            echo
+            echo '#### PlatformInterface'
+            echo '```'
+            javap -public -cp x/classes.jar io.nekohasekai.libbox.PlatformInterface
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
