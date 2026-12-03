@@ -83,6 +83,12 @@ def list_candidate_files(repo):
     return branch, [p for _, p in files[:MAX_FILES_PER_REPO]]
 
 
+def b64d(s):
+    s = s.replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
+    return base64.b64decode(s)
+
+
 def try_b64(text):
     compact = re.sub(r"\s+", "", text)
     if len(compact) < 40 or not re.fullmatch(r"[A-Za-z0-9+/=_\-]+", compact):
@@ -122,19 +128,87 @@ def flag_to_cc(name):
     return "".join(chr(ord(c) - 0x1F1E6 + 65) for c in m.group()) if m else ""
 
 
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+FPS = {"chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"}
+
+
+def is_ip(h):
+    try:
+        ipaddress.ip_address(h.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def make_tls(host, sni, sec, fp="", alpn="", pbk="", sid="", default_alpn=None):
+    name = sni or ("" if is_ip(host) else host)
+    if not name:
+        return None  # TLS روی IP بدون SNI بدون تایید گواهی ممکن نیست
+    tls = {"enabled": True, "server_name": name}
+    fp = fp if fp in FPS else ""
+    if sec == "reality":
+        tls["utls"] = {"enabled": True, "fingerprint": fp or "chrome"}
+        tls["reality"] = {"enabled": True, "public_key": pbk, "short_id": sid}
+    else:
+        if fp:
+            tls["utls"] = {"enabled": True, "fingerprint": fp}
+        a = [x for x in alpn.split(",") if x] if alpn else (default_alpn or [])
+        if a:
+            tls["alpn"] = a
+    return tls
+
+
+def make_transport(net, path, hosthdr, service, header_type=""):
+    """{} یعنی بدون transport، None یعنی توسط sing-box پشتیبانی نمی‌شود (مثل xhttp)."""
+    path = path or "/"
+    if net in ("tcp", ""):
+        return {} if header_type in ("", "none") else None
+    if net == "ws":
+        t = {"type": "ws", "path": path.split("?")[0] or "/"}
+        m = re.search(r"[?&]ed=(\d+)", path)
+        if m:
+            t["max_early_data"] = int(m.group(1))
+            t["early_data_header_name"] = "Sec-WebSocket-Protocol"
+        if hosthdr:
+            t["headers"] = {"Host": hosthdr}
+        return t
+    if net == "grpc":
+        return {"type": "grpc", "service_name": service or path.strip("/")}
+    if net == "httpupgrade":
+        t = {"type": "httpupgrade", "path": path}
+        if hosthdr:
+            t["host"] = hosthdr
+        return t
+    if net in ("h2", "http"):
+        t = {"type": "http", "path": path}
+        if hosthdr:
+            t["host"] = [hosthdr]
+        return t
+    return None
+
+
 def parse_vmess(uri):
-    raw = uri.split("://", 1)[1].split("#", 1)[0]
-    raw += "=" * (-len(raw) % 4)
-    d = json.loads(base64.b64decode(raw.replace("-", "+").replace("_", "/")).decode("utf-8", "ignore"))
-    host, port = str(d.get("add", "")), int(d.get("port", 0))
-    if str(d.get("tls", "")).lower() != "tls":
+    d = json.loads(b64d(uri.split("://", 1)[1].split("#", 1)[0]).decode("utf-8", "ignore"))
+    host, port, uid = str(d.get("add", "")), int(d.get("port", 0)), str(d.get("id", ""))
+    if str(d.get("tls", "")).lower() != "tls" or not UUID_RE.match(uid):
         return None  # vmess بدون TLS رد می‌شود
     if truthy(d.get("allowInsecure", 0)) or truthy(d.get("skip-cert-verify", 0)):
         return None
-    uid = str(d.get("id", ""))
-    return dict(proto="vmess", host=host, port=port, uid=uid, sec="tls",
-                net=str(d.get("net", "tcp")), sni=str(d.get("sni") or d.get("host") or ""),
-                path=str(d.get("path", "")), name=str(d.get("ps", "")))
+    net = str(d.get("net", "tcp")).lower()
+    sni = str(d.get("sni") or d.get("host") or "")
+    tls = make_tls(host, sni, "tls", fp=str(d.get("fp", "")), alpn=str(d.get("alpn", "")))
+    if not tls:
+        return None
+    path = str(d.get("path", ""))
+    tr = make_transport(net, path, str(d.get("host") or sni), path, str(d.get("type", "none")))
+    if tr is None:
+        return None
+    ob = {"type": "vmess", "server": host, "server_port": port, "uuid": uid,
+          "security": str(d.get("scy") or "auto"), "alter_id": int(d.get("aid", 0) or 0), "tls": tls}
+    if tr:
+        ob["transport"] = tr
+    return dict(proto="vmess", host=host, port=port, uid=uid, sec="tls", net=net,
+                sni=sni, path=path, name=str(d.get("ps", "")), ob=ob)
 
 
 def parse_generic(uri):
@@ -143,26 +217,60 @@ def parse_generic(uri):
     host, port = u.hostname, u.port
     q = {k: v for k, v in urllib.parse.parse_qsl(u.query)}
     uid = urllib.parse.unquote(u.username or "")
-    if u.password:
-        uid += ":" + urllib.parse.unquote(u.password)
+    pw = urllib.parse.unquote(u.password) if u.password else ""
     name = urllib.parse.unquote(u.fragment or "")
     if any(truthy(q.get(k, "0")) for k in ("allowInsecure", "allow_insecure", "insecure", "skip-cert-verify")):
         return None
     if scheme == "hy2":
         scheme = "hysteria2"
-    if scheme in ("hysteria2", "tuic"):
+    sni = q.get("sni") or q.get("peer") or ""
+    hosthdr = q.get("host") or sni
+    if scheme == "hysteria2":
         sec, net = "tls", "quic"
-    elif scheme == "trojan":
-        sec, net = q.get("security", "tls").lower(), q.get("type", "tcp").lower()
-    else:  # vless
-        sec, net = q.get("security", "").lower(), q.get("type", "tcp").lower()
-    if sec not in ("tls", "reality"):
-        return None  # بدون رمزنگاری TLS/Reality رد می‌شود
-    if sec == "reality" and not q.get("pbk"):
-        return None
-    return dict(proto=scheme, host=host or "", port=port or 0, uid=uid, sec=sec, net=net,
-                sni=q.get("sni") or q.get("peer") or q.get("host") or "",
-                path=q.get("path", ""), name=name)
+        tls = make_tls(host, sni, "tls", alpn=q.get("alpn", ""), default_alpn=["h3"])
+        if not tls:
+            return None
+        ob = {"type": "hysteria2", "server": host, "server_port": port,
+              "password": uid + (":" + pw if pw else ""), "tls": tls}
+        if q.get("obfs") == "salamander" and q.get("obfs-password"):
+            ob["obfs"] = {"type": "salamander", "password": q["obfs-password"]}
+        elif q.get("obfs"):
+            return None
+    elif scheme == "tuic":
+        sec, net = "tls", "quic"
+        tls = make_tls(host, sni, "tls", alpn=q.get("alpn", ""), default_alpn=["h3"])
+        if not tls or not pw or not UUID_RE.match(uid):
+            return None
+        ob = {"type": "tuic", "server": host, "server_port": port, "uuid": uid, "password": pw,
+              "congestion_control": q.get("congestion_control", "bbr"),
+              "udp_relay_mode": q.get("udp_relay_mode", "native"), "tls": tls}
+    else:  # vless / trojan
+        sec = q.get("security", "tls" if scheme == "trojan" else "").lower()
+        net = q.get("type", "tcp").lower()
+        if sec not in ("tls", "reality"):
+            return None  # بدون رمزنگاری TLS/Reality رد می‌شود
+        if sec == "reality" and not q.get("pbk"):
+            return None
+        if scheme == "vless" and (q.get("encryption", "none") not in ("none", "") or not UUID_RE.match(uid)):
+            return None
+        tls = make_tls(host, sni, sec, fp=q.get("fp", ""), alpn=q.get("alpn", ""),
+                       pbk=q.get("pbk", ""), sid=q.get("sid", ""))
+        if not tls:
+            return None
+        tr = make_transport(net, q.get("path", ""), hosthdr, q.get("serviceName", ""), q.get("headerType", ""))
+        if tr is None:
+            return None
+        if scheme == "vless":
+            ob = {"type": "vless", "server": host, "server_port": port, "uuid": uid, "tls": tls}
+            if q.get("flow") and net == "tcp":
+                ob["flow"] = q["flow"]
+        else:
+            ob = {"type": "trojan", "server": host, "server_port": port,
+                  "password": uid + (":" + pw if pw else ""), "tls": tls}
+        if tr:
+            ob["transport"] = tr
+    return dict(proto=scheme, host=host or "", port=port or 0, uid=uid + pw, sec=sec, net=net,
+                sni=sni, path=q.get("path", ""), name=name, ob=ob)
 
 
 def parse(uri):
@@ -173,7 +281,6 @@ def parse(uri):
             return None
         if not good_host(r["host"]) or not (1 <= int(r["port"]) <= 65535) or not r["uid"]:
             return None
-        r["uri"] = uri
         return r
     except Exception:
         return None
@@ -244,6 +351,7 @@ def select(per_source):
                 continue
             seen.add(k)
             r["id"] = k[:10]
+            r["ob"]["tag"] = r["id"]
             uniq.append(r)
         queues.append(uniq)
     chosen, idx = [], [0] * len(queues)
@@ -276,9 +384,9 @@ def main():
         print("No servers collected, refusing to publish.", file=sys.stderr)
         sys.exit(1)
     now = int(time.time())
-    servers = [{"id": r["id"], "uri": r["uri"], "proto": r["proto"], "host": r["host"],
-                "port": int(r["port"]), "sec": r["sec"], "net": r["net"], "sni": r["sni"],
-                "cc": flag_to_cc(r["name"]), "score": prior_score(r), "src": r["src"]}
+    servers = [{"id": r["id"], "proto": r["proto"], "host": r["host"], "port": int(r["port"]),
+                "sec": r["sec"], "net": r["net"], "cc": flag_to_cc(r["name"]),
+                "score": prior_score(r), "src": r["src"], "ob": r["ob"]}
                for r in chosen]
     by_proto = {}
     for s in servers:
@@ -295,7 +403,7 @@ def main():
 
 def selftest():
     vmess = "vmess://" + base64.b64encode(json.dumps(
-        {"add": "vm.example.net", "port": "443", "id": "abc", "tls": "tls", "net": "ws",
+        {"add": "vm.example.net", "port": "443", "id": "22222222-2222-2222-2222-222222222222", "tls": "tls", "net": "ws",
          "path": "/x", "ps": "t"}).encode()).decode()
     cases = {
         "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=reality&sni=www.a.org&pbk=KEY&sid=01&type=tcp#%F0%9F%87%A9%F0%9F%87%AA-x": True,
@@ -314,6 +422,15 @@ def selftest():
     assert len(extract_uris(text)) == len(cases)
     assert len(extract_uris(base64.b64encode(text.encode()).decode())) == len(cases)
     assert flag_to_cc(parse(list(cases)[0])["name"]) == "DE"
+    r = parse(list(cases)[0])["ob"]
+    assert r["type"] == "vless" and r["tls"]["reality"]["public_key"] == "KEY"
+    assert r["tls"]["utls"]["fingerprint"] == "chrome" and r["tls"]["server_name"] == "www.a.org"
+    h = parse("hysteria2://pw@5.6.7.8:8443?sni=a.com&obfs=salamander&obfs-password=zz")["ob"]
+    assert h["obfs"]["password"] == "zz" and h["tls"]["alpn"] == ["h3"]
+    w = parse("vless://11111111-1111-1111-1111-111111111111@c.example.net:443?security=tls&sni=c.example.net&type=ws&path=%2Fp%3Fed%3D2048&host=c.example.net")["ob"]
+    assert w["transport"]["path"] == "/p" and w["transport"]["max_early_data"] == 2048
+    assert parse("vless://11111111-1111-1111-1111-111111111111@c.example.net:443?security=tls&sni=c.example.net&type=xhttp") is None
+    assert parse("vless://11111111-1111-1111-1111-111111111111@c.example.net:443?security=tls&sni=c.example.net&type=grpc&serviceName=gs")["ob"]["transport"]["service_name"] == "gs"
     print("selftest ok")
 
 
