@@ -1,0 +1,40 @@
+name: Dump libbox API
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download libbox.aar from release core
+        run: |
+          gh release download core --repo "${{ github.repository }}" --pattern libbox.aar
+          unzip -o libbox.aar classes.jar
+
+      - name: Dump key classes
+        run: |
+          ALL=$(unzip -Z1 classes.jar | grep '\.class$' | grep -v '\$' | sed 's/\.class$//' | tr '/' '.')
+          KEY=$(echo "$ALL" | grep -E '\.(Libbox|CommandServer|CommandServerHandler|CommandClient|CommandClientHandler|CommandClientOptions|SetupOptions|TunOptions|OverrideOptions|InterfaceUpdateListener|NetworkInterface|NetworkInterfaceIterator|LocalDNSTransport|WIFIState|Notification|ConnectionOwner|StringIterator|RoutePrefix|RoutePrefixIterator|SystemProxyStatus|OutboundGroup|OutboundGroupItem|OutboundGroupIterator|OutboundGroupItemIterator|LogEntry|LogIterator|StatusMessage|ConnectionEvents|DeprecatedNoteIterator)$')
+          {
+            echo "### Key classes"
+            echo '```text'
+            javap -public -cp classes.jar $KEY 2>&1 | grep -v '^Compiled from'
+            echo '```'
+            echo "### All class names"
+            echo '```text'
+            echo "$ALL" | sed 's/^io.nekohasekai.libbox.//' | tr '\n' ' '
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
