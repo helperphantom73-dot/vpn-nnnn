@@ -35,6 +35,22 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python pipeline/fetch.py
 
+      - name: Install sing-box (config validation only, no network tests)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir sb
+          gh release download --repo SagerNet/sing-box --pattern '*linux-amd64.tar.gz' --dir sb
+          tar -xzf sb/*.tar.gz -C sb
+          BIN=$(find sb -type f -name sing-box | head -n1)
+          chmod +x "$BIN"
+          echo "SINGBOX=$PWD/$BIN" >> "$GITHUB_ENV"
+          "$BIN" version | head -n1
+
+      - name: Validate outbounds
+        run: python pipeline/validate.py
+
       - name: Publish to data branch
         run: |
           cd out
