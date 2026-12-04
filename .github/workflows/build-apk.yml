@@ -1,0 +1,78 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "parvaz-app.zip"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack app sources
+        run: |
+          test -f parvaz-app.zip || { echo "::error::parvaz-app.zip not found in repo root"; exit 1; }
+          mkdir src
+          unzip -q parvaz-app.zip -d src
+          ls src
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Get libbox core (release "core")
+        working-directory: src
+        run: gh release download core --repo "${{ github.repository }}" --pattern libbox.aar --dir app/libs
+
+      - name: Seed server list into the app
+        working-directory: src
+        run: |
+          git fetch origin data --depth=1
+          git show FETCH_HEAD:servers.json > app/src/main/assets/seed.json
+          python3 -c "import json;d=json.load(open('app/src/main/assets/seed.json'));print('seed servers:',len(d['servers']))"
+
+      - name: Install the same sing-box version (template check only)
+        run: |
+          TAG=$(gh release view core --repo "${{ github.repository }}" --json name -q .name | sed -E 's/.*\((v[^)]+)\).*/\1/')
+          echo "sing-box tag: $TAG"
+          mkdir sb
+          gh release download "$TAG" --repo SagerNet/sing-box --pattern '*linux-amd64.tar.gz' --dir sb
+          tar -xzf sb/*.tar.gz -C sb
+          BIN=$(find sb -type f -name sing-box | head -n1)
+          chmod +x "$BIN"
+          echo "SINGBOX=$PWD/$BIN" >> "$GITHUB_ENV"
+
+      - name: Validate config templates with sing-box check
+        working-directory: src
+        run: python3 ci/check_templates.py
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build debug APK
+        working-directory: src
+        run: gradle --no-daemon :app:assembleDebug -PrepoSlug="${{ github.repository }}"
+
+      - name: Publish APK
+        run: |
+          cp src/app/build/outputs/apk/debug/app-debug.apk Parvaz.apk
+          ls -la Parvaz.apk
+          gh release delete apk -y --cleanup-tag --repo "${{ github.repository }}" || true
+          gh release create apk Parvaz.apk --repo "${{ github.repository }}" \
+            --title "Parvaz APK" --notes "Debug-signed build (arm64)."
+          echo "### APK: https://github.com/${{ github.repository }}/releases/download/apk/Parvaz.apk" >> "$GITHUB_STEP_SUMMARY"
